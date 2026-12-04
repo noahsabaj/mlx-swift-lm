@@ -2384,11 +2384,13 @@ public class CacheList: BaseKVCache {
         super.init()
     }
 
-    /// Internal initializer for reconstruction from deserialized children.
-    internal init(caches: [KVCache]) {
+    /// Initializer for constructing a composite cache from an array of child caches.
+    public init(caches: [KVCache]) {
         self.caches = caches
         super.init()
     }
+
+    public var count: Int { caches.count }
 
     public override func innerState() -> [MLXArray] {
         caches.flatMap { $0.innerState() }

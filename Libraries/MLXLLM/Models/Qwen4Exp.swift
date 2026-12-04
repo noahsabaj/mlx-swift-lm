@@ -161,6 +161,9 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
             layerTypes = (0 ..< hiddenLayers).map {
                 ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention"
             }
+        } else {
+            // Transformers 5.8+ saves QSA layers as "indexed_attention".
+            layerTypes = layerTypes.map { $0 == "indexed_attention" ? "full_attention" : $0 }
         }
 
         guard let theta = ropeParameters["rope_theta"]?.asFloat() else {
@@ -1168,7 +1171,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
 
     // Not in this text-only port: the MTP head and the vision tower.
     public var excludedCheckpointNamespaces: [String] {
-        ["mtp", "model.mtp", "model.visual", "visual", "vision_tower"]
+        ["mtp", "model.mtp", "model.visual", "model.vision_tower", "visual", "vision_tower"]
     }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
@@ -1187,6 +1190,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         var weights = filterLMHeadWeights(
             from: checkpoint.weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
+        var groupedExperts = [String: [Int: MLXArray]]()
         for key in weights.keys.sorted() {
             let value = weights[key]!
 
@@ -1212,6 +1216,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
                 weights["\(base)switch_mlp.down_proj.weight"] = value
                 continue
             }
+            if let parsed = Self.parseExpertWeightKey(key) {
+                weights[key] = nil
+                groupedExperts["\(parsed.base).switch_mlp.\(parsed.proj).weight", default: [:]][
+                    parsed.index] = value
+                continue
+            }
 
             // torch (C, 1, K) to mlx (C, K, 1); a converted weight has shape[1] > 1.
             if key.hasSuffix("conv1d.weight"), value.ndim == 3, value.dim(1) == 1 {
@@ -1219,6 +1229,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             if fold, Self.foldOne.contains(where: { key.hasSuffix($0) }) {
                 weights[key] = value + MLXArray(1, dtype: value.dtype)
+            }
+        }
+        for (target, parts) in groupedExperts {
+            let ordered = (0 ..< parts.count).compactMap { parts[$0] }
+            if ordered.count == parts.count {
+                weights[target] = stacked(ordered)
             }
         }
 
@@ -1273,13 +1289,24 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         "ple_embedding.ngram_heads_offsets",
     ]
 
+    private static func parseExpertWeightKey(_ key: String) -> (
+        base: Substring, index: Int, proj: Substring
+    )? {
+        guard
+            let match = key.wholeMatch(
+                of: /^(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$/),
+            let idx = Int(match.2)
+        else { return nil }
+        return (match.1, idx, match.3)
+    }
+
     /// The model name of a checkpoint tensor or layer, or `nil` to drop it.
     private static func checkpointName(_ name: String) -> String? {
         if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.") {
             return nil
         }
-        if name.hasPrefix("model.visual.") || name.hasPrefix("visual.")
-            || name.hasPrefix("vision_tower.")
+        if name.hasPrefix("model.visual.") || name.hasPrefix("model.vision_tower.")
+            || name.hasPrefix("visual.") || name.hasPrefix("vision_tower.")
         {
             return nil
         }

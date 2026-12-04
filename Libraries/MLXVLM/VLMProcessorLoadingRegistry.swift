@@ -70,11 +70,14 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
     /// Shared instance, preloaded with this package's built-in loading rules.
     public static let shared = VLMProcessorLoadingRegistry(resolvers: [
         Qwen35ProcessorLoadingResolver(),
+        Qwen4ProcessorLoadingResolver(),
         Inkling2ProcessorLoadingResolver(),
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
             "diffusion_gemma": "DiffusionGemma4Processor",
+            "qwen4_moe": "Qwen3VLProcessor",
+            "qwen4_exp": "Qwen3VLProcessor",
         ]),
     ])
 
