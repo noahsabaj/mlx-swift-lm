@@ -1094,14 +1094,38 @@ private enum Qwen4MoENGramHash {
     }
 }
 
+/// One n-gram table that stays in its weight file. It has no parameters: a forward pass
+/// reads the rows it needs.
+private final class Qwen4MoENGramFileTable: Module {
+    let weight: MappedRows
+    let scales: MappedRows
+    let biases: MappedRows
+    let scaleType: DType
+    let quantization: BaseConfiguration.Quantization
+
+    init(
+        weight: MappedRows, scales: MappedRows, biases: MappedRows, scaleType: DType,
+        quantization: BaseConfiguration.Quantization
+    ) {
+        self.weight = weight
+        self.scales = scales
+        self.biases = biases
+        self.scaleType = scaleType
+        self.quantization = quantization
+        super.init()
+    }
+}
+
 private final class Qwen4MoENGramEmbedding: Module {
     let ngramSize: Int
     let headsPerNgram: Int
     let ngramHeads: Int
     let eosTokenId: Int
     let headVocabSizes: [Int]
+    let headDim: Int
 
-    @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
+    // `Embedding` tables, or `Qwen4MoENGramFileTable` ones after `useFileTables`.
+    @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Module]
 
     let _mults: MLXArray
     let _sizes: MLXArray
@@ -1113,6 +1137,7 @@ private final class Qwen4MoENGramEmbedding: Module {
         ngramHeads = (ngramSize - 1) * headsPerNgram
         eosTokenId = args.eosTokenId
         let headDim = args.pleEmbedDim / ngramHeads
+        self.headDim = headDim
 
         let sizes = Qwen4MoENGramHash.primes(
             from: args.ngramVocabSizeBase, skipping: pleLayerIndex * ngramHeads,
@@ -1165,9 +1190,79 @@ private final class Qwen4MoENGramEmbedding: Module {
         }
         let hashed = concatenated(rows, axis: -1)
 
+        if let tables = ngramEmbedding as? [Qwen4MoENGramFileTable] {
+            return fileRows(hashed, from: tables)
+        }
         return concatenated(
-            ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
+            ngramEmbedding.enumerated().map { h, table in
+                (table as! Embedding)(hashed[.ellipsis, h])
+            },
             axis: -1)
+    }
+
+    /// Leave the tables in the weight files, one entry per head.
+    func useFileTables(_ tables: [Qwen4MoENGramFileTable]) throws {
+        try setTables(tables)
+    }
+
+    /// Go back to tables that load with the checkpoint.
+    func useLoadedTables() throws {
+        try setTables(headVocabSizes.map { Embedding(embeddingCount: $0, dimensions: headDim) })
+    }
+
+    var usesFileTables: Bool { ngramEmbedding.first is Qwen4MoENGramFileTable }
+
+    private func setTables(_ tables: [Module]) throws {
+        try update(
+            modules: ModuleChildren(values: ["ngram_embedding": .array(tables.map { .value($0) })]),
+            verify: .none)
+    }
+
+    /// The rows `hashed` names, read from the weight files and dequantized in one call.
+    /// The same values as `QuantizedEmbedding`, head by head.
+    private func fileRows(_ hashed: MLXArray, from tables: [Qwen4MoENGramFileTable]) -> MLXArray {
+        // The row numbers must be known now, so this evaluates the token ids.
+        let indices = hashed.asArray(Int64.self)
+        let heads = tables.count
+        let first = tables[0]
+        let widths = [
+            first.weight.rowByteCount, first.scales.rowByteCount, first.biases.rowByteCount,
+        ]
+        let buffers = widths.map {
+            UnsafeMutableRawPointer.allocate(
+                byteCount: Swift.max(indices.count * $0, 1), alignment: 16)
+        }
+        defer { buffers.forEach { $0.deallocate() } }
+
+        // One item is one row of one tensor. A row that is not in the page cache waits on
+        // the disk, so the rows are read from many threads, even the few of a single token.
+        func copy(_ items: Range<Int>) {
+            for item in items {
+                let slot = item / 3
+                let table = tables[slot % heads]
+                let tensor = item % 3
+                let rows = tensor == 0 ? table.weight : tensor == 1 ? table.scales : table.biases
+                rows.copyRow(Int(indices[slot]), to: buffers[tensor] + slot * widths[tensor])
+            }
+        }
+        let items = indices.count * 3
+        let stride = items <= 512 ? 1 : 64
+        DispatchQueue.concurrentPerform(iterations: (items + stride - 1) / stride) { i in
+            copy(i * stride ..< Swift.min((i + 1) * stride, items))
+        }
+
+        func array(_ buffer: Int, _ dtype: DType) -> MLXArray {
+            let data = Data(
+                bytesNoCopy: buffers[buffer], count: indices.count * widths[buffer],
+                deallocator: .none)
+            return MLXArray(data, [indices.count, widths[buffer] / dtype.size], dtype: dtype)
+        }
+        let quantization = first.quantization
+        let embedding = dequantized(
+            array(0, .uint32), scales: array(1, first.scaleType),
+            biases: array(2, first.scaleType), groupSize: quantization.groupSize,
+            bits: quantization.bits, mode: quantization.mode)
+        return embedding.reshaped(Array(hashed.shape.dropLast()) + [-1])
     }
 
     func rebuiltConstant(_ name: String) -> MLXArray? {
@@ -1810,6 +1905,84 @@ extension Qwen4MoE: ModelComponentsProviding {
     }
 
     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+}
+
+extension Qwen4MoE: FileBackedWeightsProviding {
+    /// Leaves quantized per-head n-gram tables in the weight files. Each token reads a few
+    /// rows of them, so loading the tables would spend most of their memory on rows never used.
+    public func prepareFileBackedWeights(
+        urls: [URL], perLayerQuantization: BaseConfiguration.PerLayerQuantization?
+    ) throws -> [String] {
+        // Model path of each table tensor, and where its bytes are.
+        var located = [String: (file: Int, span: SafetensorSpan)]()
+        for (file, url) in urls.enumerated() {
+            guard let spans = try? safetensorSpansInFileOrder(url: url) else { continue }
+            for span in spans where span.name.contains(".ngram_embedding.") {
+                if let name = Self.checkpointName(span.name) {
+                    located[name] = (file, span)
+                }
+            }
+        }
+
+        var files = [Int: MappedWeightFile]()
+        func rows(_ name: String) throws -> MappedRows? {
+            guard let (file, span) = located[name] else { return nil }
+            if files[file] == nil {
+                files[file] = try MappedWeightFile(url: urls[file])
+            }
+            return MappedRows(span, in: files[file]!)
+        }
+
+        var unread = [String]()
+        for (path, module) in namedModules() {
+            guard let embedding = module as? Qwen4MoENGramEmbedding else { continue }
+            var tables = [Qwen4MoENGramFileTable]()
+            var namespaces = [String]()
+            for (head, rowCount) in embedding.headVocabSizes.enumerated() {
+                let table = "\(path).ngram_embedding.\(head)"
+                guard let weightSpan = located["\(table).weight"]?.span,
+                    let scalesSpan = located["\(table).scales"]?.span,
+                    let biasesSpan = located["\(table).biases"]?.span
+                else { break }
+                // Layer settings are keyed by the serialized name.
+                let namespace = String(weightSpan.name.dropLast(".weight".count))
+                guard let quantization = perLayerQuantization?.quantization(layer: namespace),
+                    quantization.mode == .affine,
+                    embedding.headDim % quantization.groupSize == 0,
+                    embedding.headDim * quantization.bits % 32 == 0,
+                    let scaleType = Self.scaleTypes[scalesSpan.dtype],
+                    biasesSpan.dtype == scalesSpan.dtype, weightSpan.dtype == "U32",
+                    weightSpan.shape == [rowCount, embedding.headDim * quantization.bits / 32],
+                    scalesSpan.shape == [rowCount, embedding.headDim / quantization.groupSize],
+                    biasesSpan.shape == scalesSpan.shape,
+                    tables.first.map({
+                        $0.quantization == quantization && $0.scaleType == scaleType
+                    }) ?? true,
+                    let weight = try rows("\(table).weight"),
+                    let scales = try rows("\(table).scales"),
+                    let biases = try rows("\(table).biases")
+                else { break }
+                tables.append(
+                    Qwen4MoENGramFileTable(
+                        weight: weight, scales: scales, biases: biases, scaleType: scaleType,
+                        quantization: quantization))
+                namespaces.append(namespace)
+            }
+
+            // Another layout, such as row shards or unquantized tables, loads as before.
+            if tables.count == embedding.headVocabSizes.count {
+                try embedding.useFileTables(tables)
+                unread += namespaces
+            } else if embedding.usesFileTables {
+                try embedding.useLoadedTables()
+            }
+        }
+        return unread
+    }
+
+    private static let scaleTypes: [String: DType] = [
+        "BF16": .bfloat16, "F16": .float16, "F32": .float32,
+    ]
 }
 
 extension Qwen4MoE: PreparedInputSplitting {

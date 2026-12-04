@@ -13,7 +13,8 @@ final class Qwen4MoEVLMTests: XCTestCase {
 
     private func tinyConfigJSON(
         modelType: String = "qwen4_moe",
-        fullAttentionName: String = "full_attention"
+        fullAttentionName: String = "full_attention",
+        pleEmbedDim: Int = 32
     ) -> String {
         """
         {
@@ -59,7 +60,7 @@ final class Qwen4MoEVLMTests: XCTestCase {
             "ngram_size": 3,
             "heads_per_ngram": 2,
             "ngram_vocab_size_base": 100,
-            "ple_embed_dim": 32,
+            "ple_embed_dim": \(pleEmbedDim),
             "ple_layer_ids": [2],
             "ple_conv_kernel_size": 4,
             "layer_types": ["linear_attention", "linear_attention", "linear_attention", "\(fullAttentionName)"],
@@ -87,8 +88,8 @@ final class Qwen4MoEVLMTests: XCTestCase {
         """
     }
 
-    private func makeModel() throws -> Qwen4MoE {
-        let data = Data(tinyConfigJSON().utf8)
+    private func makeModel(pleEmbedDim: Int = 32) throws -> Qwen4MoE {
+        let data = Data(tinyConfigJSON(pleEmbedDim: pleEmbedDim).utf8)
         let cfg = try JSONDecoder.json5().decode(Qwen4MoEConfiguration.self, from: data)
         try cfg.validateModelConfiguration()
         let model = Qwen4MoE(cfg)
@@ -210,5 +211,74 @@ final class Qwen4MoEVLMTests: XCTestCase {
         eval(stepA, stepB)
         let diff = abs(stepA - stepB).max().item(Float.self)
         XCTAssertLessThan(diff, 1e-5, "Restored prompt cache drifted: \(diff)")
+    }
+
+    func testFileBackedNGramTablesMatchLoadedTables() throws {
+        // MLX quantizes in groups of 32 or more, so each of the 4 heads is 32 wide.
+        let source = try makeModel(pleEmbedDim: 128)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4moe-ngram-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // A checkpoint with 4-bit n-gram tables, one per head, and the rest unquantized.
+        // The reference model holds the same tables, dequantized.
+        var weights = Dictionary(uniqueKeysWithValues: source.parameters().flattened())
+        var dequantizedWeights = weights
+        var layers = [String: BaseConfiguration.QuantizationOption]()
+        for (name, value) in weights where name.contains(".ngram_embedding.") {
+            let layer = String(name.dropLast(".weight".count))
+            let (quantized, scales, biases) = MLX.quantized(value, groupSize: 32, bits: 4)
+            weights[name] = quantized
+            weights["\(layer).scales"] = scales
+            weights["\(layer).biases"] = biases
+            layers[layer] = .quantize(.init(groupSize: 32, bits: 4))
+            dequantizedWeights[name] = dequantized(
+                quantized, scales: scales, biases: biases, groupSize: 32, bits: 4)
+        }
+        XCTAssertEqual(layers.count, 4)
+        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+
+        let config = try JSONDecoder.json5().decode(
+            Qwen4MoEConfiguration.self, from: Data(tinyConfigJSON(pleEmbedDim: 128).utf8))
+        let fileBacked = Qwen4MoE(config)
+        try loadWeights(
+            modelDirectory: directory, model: fileBacked,
+            perLayerQuantization: .init(quantization: nil, perLayerQuantization: layers))
+        let tableParameters = fileBacked.parameters().flattened().count {
+            $0.0.contains(".ngram_embedding.")
+        }
+        XCTAssertEqual(tableParameters, 0)
+
+        let loaded = source
+        try loaded.update(
+            parameters: ModuleParameters.unflattened(dequantizedWeights), verify: [.all])
+        eval(loaded)
+
+        // One prefill chunk reads rows from many threads; the steps after it read from one.
+        let ids = (0 ..< 44).map { Int32(3 + ($0 * 37) % 90) }
+        func logits(_ model: Qwen4MoE) throws -> [MLXArray] {
+            let cache = try model.newCache(parameters: nil)
+            let prompt = LMInput(text: .init(tokens: MLXArray(Array(ids[..<40])).reshaped(1, 40)))
+            guard
+                case .logits(var output) = try model.prepare(
+                    prompt, cache: cache, state: nil, prefill: .init(stepSize: 64))
+            else {
+                XCTFail("expected logits")
+                return []
+            }
+            var all = [output.logits]
+            for id in ids[40...] {
+                output = model(
+                    .init(tokens: MLXArray([id]).reshaped(1, 1)), cache: cache,
+                    state: output.state)
+                all.append(output.logits)
+            }
+            eval(all)
+            return all
+        }
+        for (step, (a, b)) in zip(try logits(fileBacked), try logits(loaded)).enumerated() {
+            XCTAssertTrue(arrayEqual(a, b).item(Bool.self), "step \(step) differs")
+        }
     }
 }
